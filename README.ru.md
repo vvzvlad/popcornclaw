@@ -114,7 +114,9 @@
   прошивкой slimBOXtv на Android 9 и SuperSU 2.82; 64-битная сборка и Magisk 26.4 — на эмуляторе
   Android 14 (arm64). В APK библиотеки для armeabi-v7a и arm64-v8a.
 - [mpv-android](https://github.com/mpv-android/mpv-android) (пакет `is.xyz.mpv`): фильмы агент
-  запускает в нём.
+  запускает в нём. 4K HDR с субтитрами плавно идёт в нашей сборке, [player/](player/): такое видео
+  декодер выводит прямо на экран, а субтитры mpv рисует на прозрачном слое поверх него. Официальная
+  сборка перерисовывает каждый кадр, и в 4K эти приставки не успевают.
 - API модели: адрес, имя модели и ключ. Проверено с nano-gpt (`https://nano-gpt.com/api/v1`,
   модель `z-ai/glm-5.3-flash`).
 - По желанию: Telegram-бот, ключ Groq для голосовых из Telegram, ключ Brave Search для поиска в
@@ -143,7 +145,7 @@
 
 ## Установка
 
-1. Поставить mpv-android.
+1. Поставить mpv-android или, для 4K HDR, нашу его сборку: `make player TV=<адрес приставки>:5555`.
 2. Поставить APK PopcornClaw ([Releases](https://github.com/vvzvlad/popcornclaw/releases)) и открыть его. Root-менеджер спросит права — разрешить навсегда.
 3. Дальше приложение всё делает само, на свежей приставке около полутора минут: становится домашним
    экраном, скачивает с GitHub и ставит Termux, а в нём socat, раскладывает свои файлы в `/data/local/popcornclaw`,
@@ -174,7 +176,8 @@
 ![Панель настроек, вкладка Model](docs/screenshots/panel-model.png)
 
 - **Экран приставки, порт 8080.** `http://<приставка>:8080/` — живой экран (MJPEG) с управлением
-  мышью и клавиатурой; он же — вкладка Screen панели. Поток напрямую — `/screen.mjpeg`.
+  мышью и клавиатурой; он же — вкладка Screen панели. Поток напрямую — `/screen.mjpeg`. От видео,
+  которое наш плеер выводит прямо на экран (4K, HDR), там видны только субтитры.
 - **Управление и настройки, порт 8081** (`ControlServer`). `http://<приставка>:8081/` — панель по
   вкладкам, с кнопками Save, Save & restart и Reboot box. Ключи в панель обратно не отдаются: на месте
   сохранённого ключа точки, пустое поле означает «не менять». `http://<приставка>:8081/mcp` —
@@ -335,6 +338,11 @@ step at 23:01».
 паролем. `make install TV=<адрес приставки>:5555` собирает APK и ставит его на приставку по adb.
 Тесты — `./gradlew testDebugUnitTest` в `launcher/`.
 
+`make player TV=<адрес приставки>:5555` собирает из исходников плеер — mpv-android и его библиотеки с нашими
+патчами, внутри [player/Dockerfile](player/Dockerfile), — подписывает тем же ключом и ставит. Официальный
+mpv-android на приставке заменяется: его APK и данные остаются в `/data/local/popcornclaw/backups`, данные
+переходят новому.
+
 ## Лицензия
 
 MIT, см. [LICENSE](LICENSE). Внутри APK — PicoClaw (MIT), TorrServer MatriX.149, ffprobe и ffmpeg из FFmpeg
@@ -342,3 +350,6 @@ MIT, см. [LICENSE](LICENSE). Внутри APK — PicoClaw (MIT), TorrServer M
 и ссылки на исходники — в окне About лаунчера и в
 [launcher/app/src/main/assets/licenses/](launcher/app/src/main/assets/licenses/). Termux в APK не
 входит: приложение скачивает официальную сборку с GitHub при первом запуске.
+
+Плеер — отдельный APK: mpv-android (MIT) с mpv (GNU GPL v2 или новее) и нашими патчами из [player/](player/),
+один из них сделан на основе патча из [roxy-tv](https://github.com/drewfoos/roxy-tv) (GNU GPL v3).

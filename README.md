@@ -114,7 +114,9 @@ returned where it matters, `…` marks cut steps of the same kind.
   slimBOXtv firmware on Android 9 and SuperSU 2.82; the 64-bit build and Magisk 26.4 on an Android 14
   (arm64) emulator. The APK carries libraries for armeabi-v7a and arm64-v8a.
 - [mpv-android](https://github.com/mpv-android/mpv-android) (package `is.xyz.mpv`): the agent plays
-  movies in it.
+  movies in it. 4K HDR with subtitles is smooth in our build of it, [player/](player/): the decoder puts
+  such video straight on the screen and mpv draws the subtitles on a transparent layer above it. The
+  official build draws every frame anew, which these boxes do not manage in 4K.
 - A model API: its address, model name and key. Tested with nano-gpt (`https://nano-gpt.com/api/v1`,
   model `z-ai/glm-5.3-flash`).
 - Optional: a Telegram bot, a Groq key for Telegram voice notes, a Brave Search key for web search, your
@@ -143,7 +145,7 @@ the GT-King, PopcornClaw has not been run on these devices.
 
 ## Installation
 
-1. Install mpv-android.
+1. Install mpv-android, or our build of it for 4K HDR: `make player TV=<box address>:5555`.
 2. Install the PopcornClaw APK ([Releases](https://github.com/vvzvlad/popcornclaw/releases)) and open it. The root manager asks for permission: allow it forever.
 3. From here the app does everything itself, in about a minute and a half on a fresh box: it becomes the
    home screen, downloads Termux from GitHub and installs it, and socat in it, lays out its files in
@@ -176,7 +178,8 @@ addresses never get there.
 ![Settings panel, Model tab](docs/screenshots/panel-model.png)
 
 - **Box screen, port 8080.** `http://<box>:8080/` is the live screen (MJPEG) with mouse and keyboard
-  control; it is also the panel's Screen tab. The raw stream is `/screen.mjpeg`.
+  control; it is also the panel's Screen tab. The raw stream is `/screen.mjpeg`. Of a video our player
+  puts straight on the screen (4K, HDR) only the subtitles are seen there.
 - **Control and settings, port 8081** (`ControlServer`). `http://<box>:8081/` is the tabbed panel with
   Save, Save & restart and Reboot box buttons. Keys never come back to the panel: a stored key shows as
   dots, and an empty field means "keep". `http://<box>:8081/mcp` is an MCP server (stateless Streamable
@@ -340,6 +343,11 @@ release with the key that the `KEY_CMD` command gives: it gets a directory as it
 `make install TV=<box address>:5555` builds the APK and installs it on the box over adb. Tests:
 `./gradlew testDebugUnitTest` in `launcher/`.
 
+`make player TV=<box address>:5555` builds the player from source inside [player/Dockerfile](player/Dockerfile),
+mpv-android and its libraries with our patches, signs it with the same key and installs it. An official
+mpv-android on the box is replaced: its APK and data are kept in `/data/local/popcornclaw/backups`, and the new
+one gets the data.
+
 ## License
 
 MIT, see [LICENSE](LICENSE). Inside the APK: PicoClaw (MIT), TorrServer MatriX.149, ffprobe and ffmpeg from FFmpeg
@@ -347,3 +355,6 @@ MIT, see [LICENSE](LICENSE). Inside the APK: PicoClaw (MIT), TorrServer MatriX.1
 and links to the sources are in the launcher's About window and in
 [launcher/app/src/main/assets/licenses/](launcher/app/src/main/assets/licenses/). Termux is not in the
 APK: the app downloads the official build from GitHub on first start.
+
+The player is an APK of its own: mpv-android (MIT) with mpv (GNU GPL v2 or later) and our patches in
+[player/](player/), one of them based on a patch from [roxy-tv](https://github.com/drewfoos/roxy-tv) (GNU GPL v3).

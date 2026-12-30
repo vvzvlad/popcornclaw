@@ -6,6 +6,7 @@
 DIR := /data/local/popcornclaw
 APP := xyz.vvzvlad.popcornclaw
 SERVICE := $(APP)/xyz.vvzvlad.popcornclaw.AgentService
+PLAYER := is.xyz.mpv
 # Recursive: TV may come from private/box.mk, which is read last.
 ADB = adb -s $(TV)
 # Termux is the agent's package manager. The GitHub build is debuggable, which is what lets
@@ -37,7 +38,7 @@ ENV := HOME=$(DIR) PICOCLAW_HOME=$(DIR) PICOCLAW_CONFIG=$(DIR)/config.json SSL_C
 	PATH=$$PATH:/data/data/com.termux/files/usr/bin PYTHONDONTWRITEBYTECODE=1
 SHELL := /bin/bash
 
-.PHONY: help install connect app termux restart logs ask
+.PHONY: help install connect app player termux restart logs ask
 
 help:
 	@grep -hE '^[a-z]+:.*## ' $(MAKEFILE_LIST) | sed 's/:.*## /\t/'
@@ -48,7 +49,7 @@ connect:
 	$(if $(TV),,$(error TV is not set: make <target> TV=<box address>:5555))
 	adb connect $(TV) >/dev/null
 
-app termux restart logs ask: connect
+app player termux restart logs ask: connect
 
 # Patched PicoClaw (picoclaw/Dockerfile) built on the docker daemon, once per ABI: the build/ directory's name
 # is the GOARCH (arm or arm64 for the boxes, amd64 for a server). Only the binary comes back.
@@ -62,12 +63,20 @@ build/arm/picoclaw build/arm64/picoclaw build/amd64/picoclaw: build/%/picoclaw: 
 	id=$$(docker create popcornclaw-picoclaw-$* /picoclaw) && { docker cp $$id:/picoclaw $@; r=$$?; docker rm $$id >/dev/null; exit $$r; }
 	touch $@
 
+# $(call sign-apk,<build image>,<apksigner in it>,<unsigned APK in it>) puts the signed APK into the target. The key is what
+# KEY_CMD gives: run with a directory as its last argument, KEY_CMD writes release.p12 (PKCS12, key alias popcornclaw) and
+# pass (its store and key password) there. apksigner signs in a throwaway container of the build image, so the key never
+# lands in an image layer; only the signed APK comes back.
+define sign-apk
+	k=$$(mktemp -d) && trap 'rm -rf "$$k"; [ -z "$$id" ] || docker rm -f "$$id" >/dev/null 2>&1' EXIT && \
+	$(KEY_CMD) "$$k" && \
+	chmod 755 "$$k" && chmod 644 "$$k/release.p12" "$$k/pass" && \
+	id=$$(docker create $(1) sh -c '$(2) sign --ks /tmp/k/release.p12 --ks-pass file:/tmp/k/pass --ks-key-alias popcornclaw --out /tmp/signed.apk $(3)') && \
+	{ docker cp "$$k" $$id:/tmp/k && docker start -a $$id && docker cp $$id:/tmp/signed.apk $@; r=$$?; docker rm $$id >/dev/null; exit $$r; }
+endef
+
 # The app (launcher/Dockerfile: the OmarchyTV launcher fork) built on the docker daemon with the PicoClaw,
-# TorrServer, ffprobe and ffmpeg binaries inside as lib/{armeabi-v7a,arm64-v8a}/lib{picoclaw,torrserver,ffprobe,ffmpeg}.so: an
-# unsigned release APK. It is signed with the key KEY_CMD gives: run with a directory as its last argument, KEY_CMD writes
-# release.p12 (PKCS12, key alias popcornclaw) and pass (its store and key password) there. apksigner signs in a
-# throwaway container of the build image, so the key never lands in an image layer; only the signed APK comes back.
-UNSIGNED_APK := app/build/outputs/apk/release/app-release-unsigned.apk
+# TorrServer, ffprobe and ffmpeg binaries inside as lib/{armeabi-v7a,arm64-v8a}/lib{picoclaw,torrserver,ffprobe,ffmpeg}.so.
 build/popcornclaw.apk: build/arm/picoclaw build/arm/libtorrserver.so build/arm/libffprobe.so build/arm/libffmpeg.so \
 	build/arm64/picoclaw build/arm64/libtorrserver.so build/arm64/libffprobe.so build/arm64/libffmpeg.so \
 	$(shell find launcher -type f -not -path 'launcher/app/src/main/jniLibs/*')
@@ -82,11 +91,14 @@ build/popcornclaw.apk: build/arm/picoclaw build/arm/libtorrserver.so build/arm/l
 	cp build/arm64/libffmpeg.so launcher/app/src/main/jniLibs/arm64-v8a/libffmpeg.so
 	$(if $(KEY_CMD),,$(error KEY_CMD is not set: a command that writes release.p12 and pass into the directory given last))
 	docker build -t popcornclaw-app launcher
-	k=$$(mktemp -d) && trap 'rm -rf "$$k"; [ -z "$$id" ] || docker rm -f "$$id" >/dev/null 2>&1' EXIT && \
-	$(KEY_CMD) "$$k" && \
-	chmod 755 "$$k" && chmod 644 "$$k/release.p12" "$$k/pass" && \
-	id=$$(docker create popcornclaw-app sh -c '$$ANDROID_HOME/build-tools/34.0.0/apksigner sign --ks /tmp/k/release.p12 --ks-pass file:/tmp/k/pass --ks-key-alias popcornclaw --out /tmp/popcornclaw.apk $(UNSIGNED_APK)') && \
-	{ docker cp "$$k" $$id:/tmp/k && docker start -a $$id && docker cp $$id:/tmp/popcornclaw.apk $@; r=$$?; docker rm $$id >/dev/null; exit $$r; }
+	$(call sign-apk,popcornclaw-app,$$ANDROID_HOME/build-tools/34.0.0/apksigner,app/build/outputs/apk/release/app-release-unsigned.apk)
+	touch $@
+
+# The player (player/Dockerfile): mpv-android with our patches, built from source on the docker daemon with all its libraries.
+build/mpv.apk: player/Dockerfile $(wildcard player/*.patch)
+	docker build -t popcornclaw-player player
+	mkdir -p $(@D)
+	$(call sign-apk,popcornclaw-player,/src/buildscripts/sdk/android-sdk-linux/build-tools/36.0.0/apksigner,/out/mpv.apk)
 	touch $@
 
 build/termux.apk:
@@ -180,6 +192,29 @@ app: build/popcornclaw.apk ## Build and install the app (launcher with the agent
 	$(ADB) shell 'appops set $(APP) SYSTEM_ALERT_WINDOW allow'
 	$(ADB) shell 'am startservice -n $(SERVICE)'
 
+# Android does not install an APK over one signed with another key, and ours are signed with the app's. Another build of the
+# player is uninstalled, and with it goes its data: its APK and data directory are kept in $(DIR)/backups, and ours gets the
+# data (`lib` and the caches are Android's own), under its own uid. A copy whose data ours has not got yet has no date in its
+# name, so a run that breaks off half way is finished by the next one.
+player: build/mpv.apk ## Build and install the player (mpv-android with our patches); an official mpv-android is replaced, its data kept
+	$(ADB) push build/mpv.apk /data/local/tmp/mpv.apk
+	$(ADB) shell 'trap "rm -f /data/local/tmp/mpv.apk" EXIT; \
+	  key() { dumpsys package $$1 | grep signatures= | grep -o "\[[^]]*\]"; }; \
+	  d=/data/data/$(PLAYER); b=$(DIR)/backups/$(PLAYER); now=$$(date +%Y%m%d-%H%M%S); \
+	  if apk=$$(pm path $(PLAYER)) && [ "$$(key $(PLAYER))" != "$$(key $(APP))" ]; then \
+	    [ ! -d $$b ] || mv $$b $$b-$$now-unused || exit 1; \
+	    am force-stop $(PLAYER) && mkdir -p $$b.part-$$now && cp "$${apk#package:}" $$b.part-$$now/base.apk && \
+	    cp -a $$d $$b.part-$$now/data && mv $$b.part-$$now $$b && pm uninstall $(PLAYER) || exit 1; \
+	  fi; \
+	  pm install -r /data/local/tmp/mpv.apk || exit 1; \
+	  [ -d $$b ] || exit 0; \
+	  am force-stop $(PLAYER); u=$$(stat -c %u $$d) || exit 1; for f in $$b/data/*; do \
+	    n=$${f##*/}; case $$n in lib|cache|code_cache) continue;; esac; \
+	    cp -a $$f $$d/ && chown -R $$u:$$u $$d/$$n || exit 1; \
+	  done; \
+	  restorecon -DR $$d; \
+	  mv $$b $$b-$$now && echo "the player that was installed and its data: $$b-$$now"'
+
 # AgentService kills the running gateway (SIGTERM, up to 10 s, then SIGKILL) and starts a new one, so the
 # restart is asynchronous: success is a live gateway with a pid other than the old one.
 # "[p]icoclaw" keeps pgrep from matching the adb shell whose command line holds the pattern.
@@ -201,9 +236,9 @@ ask: ## One-shot question to the agent from the command line: make ask Q="..."
 -include private/box.mk
 
 # Fail before the long build when the box or the signing key is missing (read after private/box.mk, which may set them).
-ifneq ($(filter install app termux restart logs ask,$(MAKECMDGOALS)),)
+ifneq ($(filter install app player termux restart logs ask,$(MAKECMDGOALS)),)
 $(if $(TV),,$(error TV is not set: make <target> TV=<box address>:5555))
 endif
-ifneq ($(filter install app build/popcornclaw.apk,$(MAKECMDGOALS)),)
+ifneq ($(filter install app player build/popcornclaw.apk build/mpv.apk,$(MAKECMDGOALS)),)
 $(if $(KEY_CMD),,$(error KEY_CMD is not set: a command that writes release.p12 and pass into the directory given last))
 endif

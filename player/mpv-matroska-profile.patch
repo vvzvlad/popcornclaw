@@ -1,0 +1,40 @@
+The codec profile of a Matroska video track, known when the file is opened: it is in the track's CodecPrivate.
+Without this mpv reads Matroska's track-list/N/codec-profile only from the opened decoder.
+
+diff --git a/demux/demux_mkv.c b/demux/demux_mkv.c
+index e9159d7..aac3881 100644
+--- a/demux/demux_mkv.c
++++ b/demux/demux_mkv.c
+@@ -1615,6 +1615,24 @@ static const char *const mkv_video_tags[][2] = {
+     {0}
+ };
+ 
++// The codec profile, known before a decoder is opened.
++static const char *get_video_profile(struct mp_codec_params *c, mkv_track_t *track)
++{
++    // CodecPrivate is an hvcC or avcC, the second byte has the profile
++    const uint8_t *d = c->extradata_size > 1 ? c->extradata : NULL;
++    const char *codec = c->codec ? c->codec : "";
++
++    if (!strcmp(codec, "hevc") && d)
++        return avcodec_profile_name(AV_CODEC_ID_HEVC, d[1] & 0x1F);
++    if (!strcmp(codec, "h264") && d)
++        return avcodec_profile_name(AV_CODEC_ID_H264, d[1]);
++    // Usually there is no CodecPrivate. Profile 2 is 4:2:0 of more than 8 bits,
++    // which is what HDR is in.
++    if (!strcmp(codec, "vp9") && pl_color_transfer_is_hdr(track->color.transfer))
++        return avcodec_profile_name(AV_CODEC_ID_VP9, 2);
++    return NULL;
++}
++
+ static void avcodec_par_destructor(void *p)
+ {
+     avcodec_parameters_free(p);
+@@ -1724,6 +1742,7 @@ static int demux_mkv_open_video(demuxer_t *demuxer, mkv_track_t *track, int idx)
+                 "CodecPrivate data (track %d).\n",
+                 track->codec_id, track->tnum);
+     }
++    sh_v->codec_profile = get_video_profile(sh_v, track);
+     sh_v->fps = track->v_frate;
+     sh_v->disp_w = track->v_width;
+     sh_v->disp_h = track->v_height;

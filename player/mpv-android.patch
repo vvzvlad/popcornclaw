@@ -1,0 +1,461 @@
+mpv-android that plays 4K and HDR straight to the screen (vo=mediacodec_embed) with mpv's subtitles on a second
+surface above it, and everything else with vo=gpu; output.lua chooses per file. Only the APK with all ABIs is built.
+
+diff --git a/app/build.gradle b/app/build.gradle
+index ffc90a0..4fb1acb 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -51,8 +51,8 @@ android {
+ 
+     splits {
+         abi {
+-            // workaround: AGP fails to build split APKs and a bundle at the same time
+-            enable !gradle.startParameter.taskNames.any { it.startsWith("bundle") }
++            // one APK with all ABIs is all that is wanted
++            enable false
+ 
+             reset()
+             // include only the ABIs that were actually built
+diff --git a/app/src/main/assets/output.lua b/app/src/main/assets/output.lua
+new file mode 100644
+index 0000000..02a260e
+--- /dev/null
++++ b/app/src/main/assets/output.lua
+@@ -0,0 +1,94 @@
++-- Chooses the video output for each file, before its video starts. 4K and HDR are more than vo=gpu can
++-- draw in time on a TV box: there the decoder puts the picture on the screen itself. That output shows
++-- nothing but what the hardware decoder gives it, so all the rest stays with the output mpv started with.
++
++local DIRECT = "mediacodec_embed"
++local drawn = mp.get_property("vo")
++local wanted = drawn
++
++local function use(vo)
++    wanted = vo
++    -- Once its surface is gone the app holds vo at null, and nothing else can be opened.
++    mp.commandv("expand-properties", "set", "vo", "${?vo==null:null}${!vo==null:" .. vo .. "}")
++end
++
++-- The track mpv is about to select.
++local function video_track()
++    local vid = mp.get_property_native("vid")
++    local pick
++    for _, track in ipairs(mp.get_property_native("track-list")) do
++        if track.type == "video" and not track.image then
++            if track.id == vid then
++                return track
++            elseif vid == "auto" and (not pick or track.default and not pick.default) then
++                pick = track
++            end
++        end
++    end
++    return pick
++end
++
++-- Whether the decoder is to put this video on the screen, if it is the hardware one.
++local function is_direct(track)
++    local codec, profile = track.codec, track["codec-profile"]
++    -- The hardware decoder of the boxes this is made for (Amlogic S922X) has neither of these.
++    if codec == "av1" or codec == "h264" and profile == "High 10" then
++        return false
++    end
++    -- The decoder shows the picture as it is coded, not turned the way the file asks.
++    if track["demux-rotation"] then
++        return false
++    end
++    return (track["demux-w"] or 0) > 1920 or (track["demux-h"] or 0) > 1088
++        or codec == "hevc" and profile == "Main 10" or codec == "vp9" and profile == "Profile 2"
++end
++
++local direct = false
++
++local function choose()
++    -- hwdec is a list, and only this one of its decoders gives the picture to the screen.
++    local hardware = ("," .. mp.get_property("hwdec") .. ","):find(",mediacodec,", 1, true)
++    -- The firmware shows all of a decoder's picture, squeezed, where only a part was to be seen.
++    local cropped = mp.get_property_number("panscan") > 0
++    use(direct and hardware and not cropped and DIRECT or drawn)
++end
++
++mp.add_hook("on_preloaded", 50, function()
++    local track = video_track()
++    direct = track ~= nil and is_direct(track)
++    choose()
++end)
++
++-- The decoder and panscan can be switched off and on during playback.
++mp.observe_property("hwdec", "string", choose)
++mp.observe_property("panscan", "number", choose)
++
++-- The hardware decoder has refused the file: something else decodes it now. The two properties are read
++-- at one moment, as the app can take the surface away or give it back between two reads.
++mp.observe_property("hwdec-current", "string", function()
++    local state = mp.command_native({"expand-text", "${current-vo} ${hwdec-current}"})
++    local vo, decoder = state:match("^(%S+) (%S+)$")
++    if vo == DIRECT and decoder ~= "mediacodec" and decoder ~= "(unavailable)" then
++        use(drawn)
++    end
++end)
++
++-- With its surface back, the app puts back the output it had, and the file may be another one by then.
++local before
++mp.observe_property("vo", "string", function(_, vo)
++    if before == "null" then
++        use(wanted)
++    end
++    before = vo
++end)
++
++-- vo=gpu shows a black screen for software frames deeper than 8 bits: without 16-bit normalised textures
++-- it takes integer ones, and the GPU driver faults on those. Such frames are made 8-bit before it.
++local shallow
++mp.observe_property("video-dec-params/pixelformat", "string", function(_, format)
++    local eight = format and format:match("^(.+p)1[0-6]$")
++    if eight ~= shallow then
++        shallow = eight
++        mp.commandv("vf", eight and "add" or "remove", "@shallow" .. (eight and ":format=" .. eight or ""))
++    end
++end)
+diff --git a/app/src/main/java/is/xyz/mpv/BaseMPVView.kt b/app/src/main/java/is/xyz/mpv/BaseMPVView.kt
+index 7d04532..9b4545d 100644
+--- a/app/src/main/java/is/xyz/mpv/BaseMPVView.kt
++++ b/app/src/main/java/is/xyz/mpv/BaseMPVView.kt
+@@ -63,16 +63,8 @@ abstract class BaseMPVView(context: Context, attrs: AttributeSet) : SurfaceView(
+         this.filePath = filePath
+     }
+ 
+-    private var voInUse: String = "gpu"
+-
+-    /**
+-     * Sets the VO to use.
+-     * It is automatically disabled/enabled when the surface dis-/appears.
+-     */
+-    fun setVo(vo: String) {
+-        voInUse = vo
+-        MPVLib.setOptionString("vo", vo)
+-    }
++    // The VO is disabled while there is no surface, this is the one to enable again
++    private var voInUse: String? = null
+ 
+     // Surface callbacks
+ 
+@@ -91,12 +83,13 @@ abstract class BaseMPVView(context: Context, attrs: AttributeSet) : SurfaceView(
+             filePath = null
+         } else {
+             // We disable video output when the context disappears, enable it back
+-            MPVLib.setPropertyString("vo", voInUse)
++            MPVLib.setPropertyString("vo", voInUse!!)
+         }
+     }
+ 
+     override fun surfaceDestroyed(holder: SurfaceHolder) {
+         Log.w(TAG, "detaching surface")
++        voInUse = MPVLib.getPropertyString("vo")
+         MPVLib.setPropertyString("vo", "null")
+         MPVLib.setPropertyString("force-window", "no")
+         // Note that before calling detachSurface() we need to be sure that libmpv
+diff --git a/app/src/main/java/is/xyz/mpv/MPVActivity.kt b/app/src/main/java/is/xyz/mpv/MPVActivity.kt
+index c9fb391..2f2e257 100644
+--- a/app/src/main/java/is/xyz/mpv/MPVActivity.kt
++++ b/app/src/main/java/is/xyz/mpv/MPVActivity.kt
+@@ -88,6 +88,7 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
+ 
+     // convenience alias
+     private val player get() = binding.player
++    private val osdView get() = binding.osd
+ 
+     private val seekBarChangeListener = object : SeekBar.OnSeekBarChangeListener {
+         override fun onProgressChanged(seekBar: SeekBar, progress: Int, fromUser: Boolean) {
+@@ -218,7 +219,8 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
+             playbackSeekbar.setOnSeekBarChangeListener(seekBarChangeListener)
+         }
+ 
+-        player.setOnTouchListener { _, e ->
++        // (covers the whole screen, which the player does not always do)
++        osdView.setOnTouchListener { _, e ->
+             if (lockedUI) false else gestures.onTouchEvent(e)
+         }
+ 
+@@ -304,6 +306,7 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
+ 
+         player.addObserver(this)
+         player.initialize(filesDir.path, cacheDir.path)
++        osdView.initialize()
+         player.playFile(filepath)
+ 
+         mediaSession = initMediaSession()
+@@ -372,6 +375,7 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
+         stopServiceRunnable.run()
+ 
+         player.removeObserver(this)
++        osdView.destroy()
+         player.destroy()
+         super.onDestroy()
+     }
+@@ -1623,6 +1627,7 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
+         updateSpeedButton()
+         updatePlaylistButtons()
+         player.loadTracks()
++        player.updateSize()
+     }
+ 
+     private fun updateAudioUI() {
+@@ -1888,6 +1893,7 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
+             "track-list" -> player.loadTracks()
+             "current-tracks/audio/selected", "current-tracks/video/image" -> updateAudioUI()
+             "hwdec-current" -> updateDecoderButton()
++            "current-vo" -> player.updateSize()
+         }
+         if (metaUpdated)
+             updateMetadataDisplay()
+@@ -1918,6 +1924,7 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
+             "video-params/aspect", "video-params/rotate" -> {
+                 updateOrientation()
+                 updatePiPParams()
++                player.updateSize()
+             }
+         }
+     }
+diff --git a/app/src/main/java/is/xyz/mpv/MPVLib.kt b/app/src/main/java/is/xyz/mpv/MPVLib.kt
+index deefad9..7a0f96c 100644
+--- a/app/src/main/java/is/xyz/mpv/MPVLib.kt
++++ b/app/src/main/java/is/xyz/mpv/MPVLib.kt
+@@ -21,6 +21,10 @@ object MPVLib {
+     external fun attachSurface(surface: Surface)
+     external fun detachSurface()
+ 
++    /** A second surface, laid over the first, for what mpv cannot draw on a surface the decoder fills. */
++    external fun attachOsdSurface(surface: Surface)
++    external fun detachOsdSurface()
++
+     external fun command(cmd: Array<out String>)
+ 
+     external fun setOptionString(name: String, value: String): Int
+diff --git a/app/src/main/java/is/xyz/mpv/MPVView.kt b/app/src/main/java/is/xyz/mpv/MPVView.kt
+index 2544d4c..e8f4259 100644
+--- a/app/src/main/java/is/xyz/mpv/MPVView.kt
++++ b/app/src/main/java/is/xyz/mpv/MPVView.kt
+@@ -13,6 +13,8 @@ import `is`.xyz.mpv.MPVLib.MpvFormat.MPV_FORMAT_FLAG
+ import `is`.xyz.mpv.MPVLib.MpvFormat.MPV_FORMAT_INT64
+ import `is`.xyz.mpv.MPVLib.MpvFormat.MPV_FORMAT_NONE
+ import `is`.xyz.mpv.MPVLib.MpvFormat.MPV_FORMAT_STRING
++import kotlin.math.min
++import kotlin.math.roundToInt
+ import kotlin.reflect.KProperty
+ 
+ internal class MPVView(context: Context, attrs: AttributeSet) : BaseMPVView(context, attrs) {
+@@ -23,7 +25,7 @@ internal class MPVView(context: Context, attrs: AttributeSet) : BaseMPVView(cont
+         MPVLib.setOptionString("profile", "fast")
+ 
+         // vo
+-        setVo(if (sharedPreferences.getBoolean("gpu_next", false))
++        MPVLib.setOptionString("vo", if (sharedPreferences.getBoolean("gpu_next", false))
+             "gpu-next"
+         else
+             "gpu")
+@@ -116,6 +118,35 @@ internal class MPVView(context: Context, attrs: AttributeSet) : BaseMPVView(cont
+     override fun postInitOptions() {
+         // we need to call write-watch-later manually
+         MPVLib.setOptionString("save-position-on-quit", "no")
++        MPVLib.command(arrayOf("load-script", "${this.context.filesDir.path}/output.lua"))
++    }
++
++    /** Width to height of a video the decoder stretches over all of this view, null when mpv draws it */
++    private var stretchedAspect: Double? = null
++
++    /** Call this when a property that [onMeasure] depends on changes. */
++    fun updateSize() {
++        val vo = MPVLib.getPropertyString("current-vo")
++        // without a VO there is nothing on screen, and the one to come is most likely the same
++        if (vo == null || vo == "null")
++            return
++        stretchedAspect = if (vo == "mediacodec_embed")
++            MPVLib.getPropertyDouble("video-params/aspect") ?: return
++        else
++            null
++        requestLayout()
++    }
++
++    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
++        val width = MeasureSpec.getSize(widthMeasureSpec)
++        val height = MeasureSpec.getSize(heightMeasureSpec)
++        val aspect = stretchedAspect
++        if (aspect == null) {
++            setMeasuredDimension(width, height)
++            return
++        }
++        val w = min(width.toDouble(), height * aspect)
++        setMeasuredDimension(w.roundToInt(), (w / aspect).roundToInt())
+     }
+ 
+     fun onPointerEvent(event: MotionEvent): Boolean {
+@@ -185,6 +216,7 @@ internal class MPVView(context: Context, attrs: AttributeSet) : BaseMPVView(cont
+             Property("track-list"),
+             Property("video-params/aspect", MPV_FORMAT_DOUBLE),
+             Property("video-params/rotate", MPV_FORMAT_DOUBLE),
++            Property("current-vo"),
+             Property("playlist-pos", MPV_FORMAT_INT64),
+             Property("playlist-count", MPV_FORMAT_INT64),
+             Property("current-tracks/video/image"),
+diff --git a/app/src/main/java/is/xyz/mpv/OsdView.kt b/app/src/main/java/is/xyz/mpv/OsdView.kt
+new file mode 100644
+index 0000000..74ba6c3
+--- /dev/null
++++ b/app/src/main/java/is/xyz/mpv/OsdView.kt
+@@ -0,0 +1,32 @@
++package `is`.xyz.mpv
++
++import android.content.Context
++import android.graphics.PixelFormat
++import android.util.AttributeSet
++import android.view.SurfaceHolder
++import android.view.SurfaceView
++
++/** mpv's subtitles and OSD over a video that the decoder itself puts on the player's surface. */
++internal class OsdView(context: Context, attrs: AttributeSet) : SurfaceView(context, attrs), SurfaceHolder.Callback {
++    init {
++        setZOrderMediaOverlay(true)
++        holder.setFormat(PixelFormat.TRANSLUCENT)
++    }
++
++    /** Call this once libmpv is initialized. */
++    fun initialize() = holder.addCallback(this)
++
++    /** Call this before libmpv is deinitialized. */
++    fun destroy() = holder.removeCallback(this)
++
++    override fun surfaceCreated(holder: SurfaceHolder) {
++        // surfaceChanged() always follows
++    }
++
++    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
++        // mpv takes the size of the surface when it is attached
++        MPVLib.attachOsdSurface(holder.surface)
++    }
++
++    override fun surfaceDestroyed(holder: SurfaceHolder) = MPVLib.detachOsdSurface()
++}
+diff --git a/app/src/main/java/is/xyz/mpv/Utils.kt b/app/src/main/java/is/xyz/mpv/Utils.kt
+index 7140c58..ec20887 100644
+--- a/app/src/main/java/is/xyz/mpv/Utils.kt
++++ b/app/src/main/java/is/xyz/mpv/Utils.kt
+@@ -33,26 +33,17 @@ import kotlin.math.roundToInt
+ 
+ internal object Utils {
+     private fun copyAssetFile(assetManager: AssetManager, filename: String, outFile: File): Boolean {
+-        var ins: InputStream? = null
+-        var out: OutputStream? = null
+         try {
+-            ins = assetManager.open(filename, AssetManager.ACCESS_STREAMING)
+-            // Note that .available() will return the full file size for asset streams, and it even works
+-            // for compressed assets. Though none of this is documented...
+-            val avail = ins.available().toLong()
+-            if (outFile.length() == avail) {
+-                Log.v(TAG, "Skipping copy of asset file (exists same size): $filename")
++            val data = assetManager.open(filename, AssetManager.ACCESS_BUFFER).use { it.readBytes() }
++            if (outFile.exists() && outFile.readBytes().contentEquals(data)) {
++                Log.v(TAG, "Skipping copy of asset file (exists already): $filename")
+                 return true
+             }
+-            out = FileOutputStream(outFile)
+-            ins.copyTo(out)
+-            Log.w(TAG, "Copied asset file ($avail bytes): $filename")
++            outFile.writeBytes(data)
++            Log.w(TAG, "Copied asset file (${data.size} bytes): $filename")
+         } catch (e: IOException) {
+             Log.e(TAG, "Failed to copy asset file: $filename", e)
+             return false
+-        } finally {
+-            out?.close()
+-            ins?.close()
+         }
+         return true
+     }
+@@ -92,7 +83,7 @@ internal object Utils {
+ 
+     fun copyAssets(context: Context) {
+         val assetManager = context.assets
+-        val files = arrayOf("cacert.pem")
++        val files = arrayOf("cacert.pem", "output.lua")
+         val configDir = context.filesDir.path
+ 
+         for (name in files) {
+diff --git a/app/src/main/jni/render.cpp b/app/src/main/jni/render.cpp
+index 1df2bb5..cd8dfa6 100644
+--- a/app/src/main/jni/render.cpp
++++ b/app/src/main/jni/render.cpp
+@@ -9,9 +9,13 @@
+ extern "C" {
+     jni_func(void, attachSurface, jobject surface_);
+     jni_func(void, detachSurface);
++
++    jni_func(void, attachOsdSurface, jobject surface_);
++    jni_func(void, detachOsdSurface);
+ };
+ 
+ static jobject surface;
++static jobject osd_surface;
+ 
+ jni_func(void, attachSurface, jobject surface_) {
+     CHECK_MPV_INIT();
+@@ -36,3 +40,30 @@ jni_func(void, detachSurface) {
+     env->DeleteGlobalRef(surface);
+     surface = NULL;
+ }
++
++static void set_osd_surface(JNIEnv *env, jobject next) {
++    // The video output has let go of the previous surface when this returns.
++    int64_t wid = reinterpret_cast<intptr_t>(next);
++    int result = mpv_set_option(g_mpv, "android-osd-wid", MPV_FORMAT_INT64, &wid);
++    if (result < 0)
++         ALOGE("mpv_set_option(android-osd-wid) returned error %s", mpv_error_string(result));
++
++    if (osd_surface)
++        env->DeleteGlobalRef(osd_surface);
++    osd_surface = next;
++}
++
++jni_func(void, attachOsdSurface, jobject surface_) {
++    CHECK_MPV_INIT();
++
++    jobject next = env->NewGlobalRef(surface_);
++    if (!next)
++        die("invalid surface provided");
++    set_osd_surface(env, next);
++}
++
++jni_func(void, detachOsdSurface) {
++    CHECK_MPV_INIT();
++
++    set_osd_surface(env, NULL);
++}
+diff --git a/app/src/main/res/layout/player.xml b/app/src/main/res/layout/player.xml
+index b2a85e5..64b51ef 100644
+--- a/app/src/main/res/layout/player.xml
++++ b/app/src/main/res/layout/player.xml
+@@ -8,6 +8,12 @@
+     <is.xyz.mpv.MPVView
+         android:id="@+id/player"
+         android:layout_width="match_parent"
++        android:layout_height="match_parent"
++        android:layout_centerInParent="true" />
++
++    <is.xyz.mpv.OsdView
++        android:id="@+id/osd"
++        android:layout_width="match_parent"
+         android:layout_height="match_parent" />
+ 
+     <!-- so that insets can be applied as margins -->
+diff --git a/buildscripts/scripts/mpv-android.sh b/buildscripts/scripts/mpv-android.sh
+index 1bb3dc9..cfc7739 100755
+--- a/buildscripts/scripts/mpv-android.sh
++++ b/buildscripts/scripts/mpv-android.sh
+@@ -50,7 +50,7 @@ printf '%s\n' \
+ if [ -n "$DONT_BUILD_RELEASE" ]; then
+ 	./gradlew assembleDebug
+ else
+-	./gradlew assembleDebug assembleRelease
++	./gradlew assembleDefaultRelease
+ 	if [ -n "$BUNDLE" ]; then
+ 		# needs to be a separate invocation due to AGP bugs...
+ 		./gradlew bundleRelease

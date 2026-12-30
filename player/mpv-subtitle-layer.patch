@@ -1,0 +1,431 @@
+Subtitles and OSD for vo=mediacodec_embed. The decoder fills the video's surface itself, so mpv draws its own
+on a second, transparent surface laid over it (--android-osd-wid), placed by the picture's rectangle on the screen.
+
+From roxy-tv, https://github.com/drewfoos/roxy-tv, GPL-3.0:
+apps/android/tools/libmpv-patches/mpv/0001-mediacodec-embed-subtitle-surface.patch, modified: all of the OSD is
+drawn, not only the subtitles, by the picture's rectangle, and the VO accepts software frames.
+
+diff --git a/options/options.c b/options/options.c
+index e8b590a..a7d2872 100644
+--- a/options/options.c
++++ b/options/options.c
+@@ -252,6 +252,9 @@ static const m_option_t mp_vo_opt_list[] = {
+ #if HAVE_EGL_ANDROID
+     {"android-surface-size", OPT_SIZE_BOX(android_surface_size)},
+ #endif
++#if HAVE_ANDROID
++    {"android-osd-wid", OPT_INT64(android_osd_wid)},
++#endif
+ #if HAVE_D3D11
+     {"d3d11-composition-size", OPT_SIZE_BOX(d3d11_composition_size)},
+ #endif
+diff --git a/options/options.h b/options/options.h
+index 26a7913..ada7cc0 100644
+--- a/options/options.h
++++ b/options/options.h
+@@ -86,6 +86,7 @@ typedef struct mp_vo_opts {
+     int video_sync;
+ 
+     struct m_geometry android_surface_size;
++    int64_t android_osd_wid;
+ 
+     struct m_geometry d3d11_composition_size;
+ 
+diff --git a/player/command.c b/player/command.c
+index da61e1c..779c851 100644
+--- a/player/command.c
++++ b/player/command.c
+@@ -8479,6 +8479,15 @@ void mp_option_run_callback(struct MPContext *mpctx, struct mp_option_callback *
+             vo_control(mpctx->video_out, VOCTRL_EXTERNAL_RESIZE, NULL);
+     }
+ 
++    if (opt_ptr == &opts->vo->android_osd_wid) {
++        // Waited for: once the option is set, the VO no longer uses the surface it
++        // had before, and the caller may let that one go.
++        if (mpctx->video_out) {
++            int64_t wid = opts->vo->android_osd_wid;
++            vo_control(mpctx->video_out, VOCTRL_ANDROID_OSD_WID, &wid);
++        }
++    }
++
+     if (opt_ptr == &opts->input_commands) {
+         mpctx->command_ctx->command_opts_processed = false;
+         run_command_opts(mpctx);
+diff --git a/player/sub.c b/player/sub.c
+index b5dcb0c..8028c88 100644
+--- a/player/sub.c
++++ b/player/sub.c
+@@ -153,6 +153,11 @@ static bool update_subtitle(struct MPContext *mpctx, double video_pts,
+                 osd_query_and_reset_want_redraw(mpctx->osd);
+                 vo_redraw(mpctx->video_out);
+             }
++        } else if (sub_updated && mpctx->paused && mpctx->video_out) {
++            // Paused on a frame of a video, which nothing draws again by
++            // itself: the packets of a track switched on now can arrive after
++            // the redraw the switch asked for.
++            vo_redraw(mpctx->video_out);
+         }
+     }
+ 
+diff --git a/video/out/vo.c b/video/out/vo.c
+index b6beb26..f50579b 100644
+--- a/video/out/vo.c
++++ b/video/out/vo.c
+@@ -1080,6 +1080,13 @@ static void do_redraw(struct vo *vo)
+ 
+     if (vo->driver->caps & (VO_CAP_NORETAIN | VO_CAP_UNTIMED)) {
+         mp_mutex_unlock(&in->lock);
++        // There is no frame to draw again, but the VO's own layer may have
++        // changed (OSD, or subtitles switched while paused).
++        if (vo->driver->caps & VO_CAP_OSD_LAYER) {
++            struct vo_frame none = {.redraw = true, .still = true, .duration = -1};
++            vo->driver->draw_frame(vo, &none);
++            vo->driver->flip_page(vo);
++        }
+         return;
+     }
+ 
+diff --git a/video/out/vo.h b/video/out/vo.h
+index f24918d..10a4aef 100644
+--- a/video/out/vo.h
++++ b/video/out/vo.h
+@@ -72,6 +72,10 @@ enum mp_voctrl {
+     // you could install your own listener.
+     VOCTRL_VO_OPTS_CHANGED,
+ 
++    // The surface for the VO's own OSD layer changed (--android-osd-wid):
++    // int64_t*, a jobject of an android.view.Surface, or 0 for none.
++    VOCTRL_ANDROID_OSD_WID,
++
+     /* private to vo_gpu */
+     VOCTRL_LOAD_HWDEC_API,
+ 
+@@ -205,6 +209,9 @@ enum {
+     VO_CAP_FRAMEOWNER   = 1 << 5,
+     // VO does handle mp_image_params.vflip
+     VO_CAP_VFLIP        = 1 << 6,
++    // VO keeps no frame, but has a layer of its own for subtitles and OSD
++    // that a redraw updates (vo_mediacodec_embed).
++    VO_CAP_OSD_LAYER    = 1 << 7,
+ };
+ 
+ enum {
+diff --git a/video/out/vo_mediacodec_embed.c b/video/out/vo_mediacodec_embed.c
+index 985b526..31317f9 100644
+--- a/video/out/vo_mediacodec_embed.c
++++ b/video/out/vo_mediacodec_embed.c
+@@ -15,11 +15,18 @@
+  * License along with mpv.  If not, see <http://www.gnu.org/licenses/>.
+  */
+ 
++#include <string.h>
++
++#include <android/native_window_jni.h>
+ #include <libavcodec/mediacodec.h>
+ #include <libavutil/hwcontext.h>
+ #include <libavutil/hwcontext_mediacodec.h>
+ 
+ #include "common/common.h"
++#include "common/msg.h"
++#include "misc/jni.h"
++#include "sub/draw_bmp.h"
++#include "sub/osd.h"
+ #include "vo.h"
+ #include "video/mp_image.h"
+ #include "video/hwdec.h"
+@@ -27,8 +34,211 @@
+ struct priv {
+     struct mp_image *next_image;
+     struct mp_hwdec_ctx hwctx;
++
++    // Subtitles and OSD on a second surface laid over the video's
++    // (--android-osd-wid). The decoder fills the video's surface itself, so
++    // nothing can be drawn there; without this the VO shows neither.
++    int64_t osd_wid;            // the surface in use (0: none)
++    ANativeWindow *osd_window;
++    int osd_w, osd_h;
++    struct mp_osd_res osd_res;  // osd_w x osd_h, the margins around the video
++    struct mp_draw_sub_cache *osd_cache;
++    double osd_pts;             // of the last frame shown: what a redraw draws
++    bool osd_all;               // draw, though nothing has changed
++    bool osd_locked;            // drawn; flip_page() shows it with the frame
++    bool osd_failed;            // the surface refused a drawing (said once)
+ };
+ 
++// Shows what layer_draw() drew.
++static void layer_post(struct vo *vo)
++{
++    struct priv *p = vo->priv;
++    if (p->osd_locked)
++        ANativeWindow_unlockAndPost(p->osd_window);
++    p->osd_locked = false;
++}
++
++// The surface is no longer drawn to (its buffers are not what this file writes).
++// Nothing is shown on it by this.
++static void layer_give_up(struct vo *vo, int format)
++{
++    struct priv *p = vo->priv;
++    MP_ERR(vo, "The OSD surface has the wrong format (%d): not used.\n", format);
++    ANativeWindow_release(p->osd_window);
++    p->osd_window = NULL;
++}
++
++// Locks the surface's next buffer, all of it: the system then copies nothing into
++// it, and the caller draws every pixel. Nothing is assumed of what a buffer holds.
++// The surface hands a few out in turn, each with what was drawn to it some frames
++// ago, and may replace one by another at the same address: keeping track of them
++// would save a clear per drawn frame and risk a line left over, or one missing.
++static bool layer_lock(struct vo *vo, ANativeWindow_Buffer *buf)
++{
++    struct priv *p = vo->priv;
++    // Looked at before the lock: a locked buffer can only be given back by showing
++    // it (there is no unlock that does not post), and one of another format cannot
++    // be written by this file, so it would go on screen with whatever it holds.
++    int format = ANativeWindow_getFormat(p->osd_window);
++    if (format != WINDOW_FORMAT_RGBA_8888) {
++        layer_give_up(vo, format);
++        return false;
++    }
++    ARect all = {0, 0, p->osd_w, p->osd_h};
++    if (ANativeWindow_lock(p->osd_window, buf, &all) < 0) {
++        mp_msg(vo->log, p->osd_failed ? MSGL_TRACE : MSGL_WARN,
++               "The OSD surface cannot be drawn to.\n");
++        p->osd_failed = true;
++        return false;
++    }
++    p->osd_failed = false;
++    if (buf->format != WINDOW_FORMAT_RGBA_8888) {
++        // The surface said RGBA and handed out something else: it has to be shown
++        // to be given back. Made empty first where the size of its pixels is
++        // known, so that what goes on screen is at least not left-over memory.
++        size_t pixel = buf->format == WINDOW_FORMAT_RGBX_8888 ? 4 :
++                       buf->format == WINDOW_FORMAT_RGB_565 ? 2 : 0;
++        memset(buf->bits, 0, (size_t)buf->stride * pixel * buf->height);
++        ANativeWindow_unlockAndPost(p->osd_window);
++        layer_give_up(vo, buf->format);
++        return false;
++    }
++    memset(buf->bits, 0, (size_t)buf->stride * 4 * buf->height);
++    return true;
++}
++
++static uint32_t *layer_row(ANativeWindow_Buffer *buf, int x, int y)
++{
++    return (uint32_t *)((uint8_t *)buf->bits + (size_t)y * buf->stride * 4) + x;
++}
++
++// Makes the surface see-through again (the VO is going away).
++static void layer_clear(struct vo *vo)
++{
++    struct priv *p = vo->priv;
++    if (!p->osd_window)
++        return;
++    layer_post(vo);
++    ANativeWindow_Buffer buf;
++    if (!layer_lock(vo, &buf))
++        return;
++    ANativeWindow_unlockAndPost(p->osd_window);
++    p->osd_all = true;
++}
++
++static void layer_detach(struct vo *vo)
++{
++    struct priv *p = vo->priv;
++    if (!p->osd_window)
++        return;
++    layer_post(vo);
++    ANativeWindow_release(p->osd_window);
++    p->osd_window = NULL;
++    p->osd_wid = 0;
++}
++
++// Places subtitles and OSD by the video's rectangle on a screen as large as the
++// layer. The app gives the video's surface that same rectangle.
++static void layer_resize(struct vo *vo)
++{
++    struct priv *p = vo->priv;
++    if (!p->osd_window)
++        return;
++    vo->dwidth = p->osd_w;
++    vo->dheight = p->osd_h;
++    struct mp_rect src, dst;
++    vo_get_src_dst_rects(vo, &src, &dst, &p->osd_res);
++    vo->want_redraw = true;
++}
++
++// [wid]: a jobject of an android.view.Surface, or 0 for none. The caller keeps
++// it valid until it has set another.
++static void layer_attach(struct vo *vo, int64_t wid)
++{
++    struct priv *p = vo->priv;
++    if (wid == p->osd_wid)
++        return;
++    layer_detach(vo);
++    if (!wid)
++        return;
++
++    JNIEnv *env = MP_JNI_GET_ENV(vo);
++    ANativeWindow *window =
++        env ? ANativeWindow_fromSurface(env, (jobject)(intptr_t)wid) : NULL;
++    if (!window) {
++        MP_ERR(vo, "The OSD surface cannot be used.\n");
++        return;
++    }
++    int w = ANativeWindow_getWidth(window), h = ANativeWindow_getHeight(window);
++    if (w <= 0 || h <= 0 || ANativeWindow_setBuffersGeometry(
++            window, w, h, WINDOW_FORMAT_RGBA_8888) < 0 ||
++        ANativeWindow_getFormat(window) != WINDOW_FORMAT_RGBA_8888)
++    {
++        MP_ERR(vo, "The OSD surface cannot be used (%dx%d, format %d).\n",
++               w, h, (int)ANativeWindow_getFormat(window));
++        ANativeWindow_release(window);
++        return;
++    }
++    MP_VERBOSE(vo, "Subtitles and OSD on their own surface, %dx%d.\n", w, h);
++    p->osd_window = window;
++    p->osd_wid = wid;
++    p->osd_w = w;
++    p->osd_h = h;
++    p->osd_all = true;
++    p->osd_failed = false;
++    layer_resize(vo);
++}
++
++// Draws the subtitles of [osd_pts] and the OSD into the surface's next buffer, if
++// they are not what it shows already. layer_post() shows them.
++static void layer_draw(struct vo *vo)
++{
++    struct priv *p = vo->priv;
++    if (!p->osd_window || p->osd_locked)
++        return;
++
++    struct sub_bitmap_list *sbs = osd_render(vo->osd, p->osd_res, p->osd_pts, 0,
++                                             mp_draw_sub_formats);
++    if (!sbs)
++        return;
++
++    if (!p->osd_cache)
++        p->osd_cache = mp_draw_sub_alloc(p, vo->global);
++
++    struct mp_rect act[32], mod[1];
++    int num_act = 0, num_mod = 0;
++    // BGRA with premultiplied alpha, [osd_w] x [osd_h], see-through where
++    // there is nothing. [act]: where there is something; [mod]: what changed
++    // since the last call (only whether anything did is used).
++    struct mp_image *osd = mp_draw_sub_overlay(p->osd_cache, sbs,
++                                               act, MP_ARRAY_SIZE(act), &num_act,
++                                               mod, MP_ARRAY_SIZE(mod), &num_mod);
++    if (!osd || (!num_mod && !p->osd_all))
++        goto done; // the buffer on show is the overlay as it is
++
++    ANativeWindow_Buffer buf;
++    if (!layer_lock(vo, &buf))
++        goto done;
++    int w = MPMIN(buf.width, osd->w), h = MPMIN(buf.height, osd->h);
++    for (int n = 0; n < num_act; n++) {
++        int x0 = MPCLAMP(act[n].x0, 0, w), x1 = MPCLAMP(act[n].x1, 0, w);
++        for (int y = MPCLAMP(act[n].y0, 0, h); y < MPCLAMP(act[n].y1, 0, h); y++) {
++            const uint32_t *src = mp_image_pixel_ptr(osd, 0, 0, y);
++            uint32_t *dst = layer_row(&buf, 0, y);
++            // The surface's bytes are R G B A, the overlay's B G R A.
++            for (int x = x0; x < x1; x++) {
++                uint32_t v = src[x];
++                dst[x] = (v & 0xFF00FF00u) | ((v & 0xFFu) << 16) | ((v >> 16) & 0xFFu);
++            }
++        }
++    }
++    p->osd_locked = true;
++    p->osd_all = false;
++
++done:
++    talloc_free(sbs);
++}
++
+ static AVBufferRef *create_mediacodec_device_ref(struct vo *vo)
+ {
+     AVBufferRef *device_ref = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_MEDIACODEC);
+@@ -62,17 +272,22 @@ static int preinit(struct vo *vo)
+     }
+ 
+     hwdec_devices_add(vo->hwdec_devs, &p->hwctx);
++    p->osd_pts = MP_NOPTS_VALUE;
++    layer_attach(vo, vo->opts->android_osd_wid);
+     return 0;
+ }
+ 
+ static void flip_page(struct vo *vo)
+ {
+     struct priv *p = vo->priv;
++    layer_post(vo);
+     if (!p->next_image)
+         return;
+ 
+-    AVMediaCodecBuffer *buffer = (AVMediaCodecBuffer *)p->next_image->planes[3];
+-    av_mediacodec_release_buffer(buffer, 1);
++    if (p->next_image->imgfmt == IMGFMT_MEDIACODEC) {
++        AVMediaCodecBuffer *buffer = (AVMediaCodecBuffer *)p->next_image->planes[3];
++        av_mediacodec_release_buffer(buffer, 1);
++    }
+     mp_image_unrefp(&p->next_image);
+ }
+ 
+@@ -86,21 +301,38 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+ 
+     talloc_free(p->next_image);
+     p->next_image = mpi;
++
++    // A redraw (no frame) draws for the frame shown last.
++    if (mpi && mpi->pts != MP_NOPTS_VALUE)
++        p->osd_pts = mpi->pts;
++    layer_draw(vo);
+     return VO_TRUE;
+ }
+ 
+ static int query_format(struct vo *vo, int format)
+ {
+-    return format == IMGFMT_MEDIACODEC;
++    // Software frames are accepted and not shown. Refused, they would end the
++    // video track, and with it a file that has no sound, before the player can
++    // switch to a VO that shows them.
++    return format == IMGFMT_MEDIACODEC || !IMGFMT_IS_HWACCEL(format);
+ }
+ 
+ static int control(struct vo *vo, uint32_t request, void *data)
+ {
++    switch (request) {
++    case VOCTRL_ANDROID_OSD_WID:
++        layer_attach(vo, *(int64_t *)data);
++        return VO_TRUE;
++    case VOCTRL_SET_PANSCAN:
++        layer_resize(vo);
++        return VO_TRUE;
++    }
+     return VO_NOTIMPL;
+ }
+ 
+ static int reconfig(struct vo *vo, struct mp_image_params *params)
+ {
++    layer_resize(vo);
+     return 0;
+ }
+ 
+@@ -109,6 +341,9 @@ static void uninit(struct vo *vo)
+     struct priv *p = vo->priv;
+     mp_image_unrefp(&p->next_image);
+ 
++    layer_clear(vo);
++    layer_detach(vo);
++
+     hwdec_devices_remove(vo->hwdec_devs, &p->hwctx);
+     av_buffer_unref(&p->hwctx.av_device_ref);
+ }
+@@ -116,7 +351,7 @@ static void uninit(struct vo *vo)
+ const struct vo_driver video_out_mediacodec_embed = {
+     .description = "Android (Embedded MediaCodec Surface)",
+     .name = "mediacodec_embed",
+-    .caps = VO_CAP_NORETAIN,
++    .caps = VO_CAP_NORETAIN | VO_CAP_OSD_LAYER,
+     .preinit = preinit,
+     .query_format = query_format,
+     .control = control,
