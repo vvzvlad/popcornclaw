@@ -5,7 +5,7 @@
 ИИ-агент для Android TV, который сам ищет и включает фильмы. Агент на
 [PicoClaw](https://github.com/sipeed/picoclaw) работает на самой приставке от root: у него есть её shell,
 недостающие программы он ставит себе сам из Termux, чинит мелочи на приставке, ищет раздачи и запускает
-их в mpv-android через встроенный TorrServer, подбирает субтитры и будит телевизор по HDMI-CEC. Говорить
+их в своей сборке mpv через встроенный TorrServer, подбирает субтитры и будит телевизор по HDMI-CEC. Говорить
 с ним можно кнопкой микрофона на пульте с голосом — с любого экрана, во время фильма тоже, — и через
 своего Telegram-бота, текстом и голосовыми. Разговор у них один.
 
@@ -113,10 +113,6 @@
 - Android TV приставка с Android 7.0 или новее и root. Проверено на Beelink GT-King и GT-King Pro с
   прошивкой slimBOXtv на Android 9 и SuperSU 2.82; 64-битная сборка и Magisk 26.4 — на эмуляторе
   Android 14 (arm64). В APK библиотеки для armeabi-v7a и arm64-v8a.
-- [mpv-android](https://github.com/mpv-android/mpv-android) (пакет `is.xyz.mpv`): фильмы агент
-  запускает в нём. 4K HDR с субтитрами плавно идёт в нашей сборке, [player/](player/): такое видео
-  декодер выводит прямо на экран, а субтитры mpv рисует на прозрачном слое поверх него. Официальная
-  сборка перерисовывает каждый кадр, и в 4K эти приставки не успевают.
 - API модели: адрес, имя модели и ключ. Проверено с nano-gpt (`https://nano-gpt.com/api/v1`,
   модель `z-ai/glm-5.3-flash`).
 - По желанию: Telegram-бот, ключ Groq для голосовых из Telegram, ключ Brave Search для поиска в
@@ -145,17 +141,23 @@
 
 ## Установка
 
-1. Поставить mpv-android или, для 4K HDR, нашу его сборку: `make player TV=<адрес приставки>:5555`.
-2. Поставить APK PopcornClaw ([Releases](https://github.com/vvzvlad/popcornclaw/releases)) и открыть его. Root-менеджер спросит права — разрешить навсегда.
-3. Дальше приложение всё делает само, на свежей приставке около полутора минут: становится домашним
-   экраном, скачивает с GitHub и ставит Termux, а в нём socat, раскладывает свои файлы в `/data/local/popcornclaw`,
-   включает поиск RuTor во встроенном TorrServer, вписывает в `mpv.conf` mpv-android сокет, через
-   который агент управляет плеером (`input-ipc-server=@mpv`, если своего там нет), и даёт себе доступ к
-   микрофону и к окнам поверх других приложений.
-4. На главном экране появится QR с подписью «Scan to configure» и PIN. Отсканировать его телефоном —
+1. Поставить APK PopcornClaw ([Releases](https://github.com/vvzvlad/popcornclaw/releases)) и открыть его. Root-менеджер спросит права — разрешить навсегда.
+2. Дальше приложение всё делает само, на свежей приставке около полутора минут: становится домашним
+   экраном, ставит плеер, который везёт с собой, скачивает с GitHub и ставит Termux, а в нём socat,
+   раскладывает свои файлы в `/data/local/popcornclaw`, включает поиск RuTor во встроенном TorrServer,
+   вписывает в `mpv.conf` плеера сокет, через который агент им управляет (`input-ipc-server=@mpv`, если
+   своего там нет), и даёт себе доступ к микрофону и к окнам поверх других приложений.
+3. На главном экране появится QR с подписью «Scan to configure» и PIN. Отсканировать его телефоном —
    откроется панель настроек приставки.
-5. Во вкладке Model заполнить Model, API base и API key и нажать Save. Через несколько секунд агент
+4. Во вкладке Model заполнить Model, API base и API key и нажать Save. Через несколько секунд агент
    запустится. Пока этих трёх полей нет, агент не запускается, и вкладка Model пишет об этом.
+
+Плеер — [mpv-android](https://github.com/mpv-android/mpv-android) с нашими патчами, [player/](player/), он
+ставится отдельным приложением (пакет `is.xyz.mpv`). 4K HDR с субтитрами идёт в нём плавно: такое видео
+декодер выводит прямо на экран, а субтитры mpv рисует на прозрачном слое поверх него. Официальная сборка
+перерисовывает каждый кадр, и в 4K эти приставки не успевают. Официальный mpv-android, если он уже стоит,
+заменяется: его APK и данные остаются в `/data/local/popcornclaw/backups`, настройки и позиции просмотра
+переходят новому. Обновляется плеер вместе с приложением.
 
 Остальное — в своих вкладках панели: Telegram (токен бота, ID пользователей, которым бот отвечает, и
 адрес Bot API, если `api.telegram.org` не открывается), STT (ключ Groq; голос с пульта распознаёт сама
@@ -331,25 +333,21 @@ step at 23:01».
 Всё тяжёлое собирается в Docker: PicoClaw с патчами из [picoclaw/](picoclaw/) — целью
 `make build/arm/picoclaw` и `make build/arm64/picoclaw`, APK — Gradle внутри
 [launcher/Dockerfile](launcher/Dockerfile), вместе с бинарниками PicoClaw, TorrServer, ffprobe и ffmpeg в
-`lib/armeabi-v7a/` и `lib/arm64-v8a/`. Docker CLI может смотреть на удалённый
+`lib/armeabi-v7a/` и `lib/arm64-v8a/` и плеером в `assets/player/mpv.apk`. Плеер, mpv-android и его библиотеки
+с нашими патчами, собирается из исходников внутри [player/Dockerfile](player/Dockerfile) и подписывается тем же
+ключом (`make build/mpv.apk`). Docker CLI может смотреть на удалённый
 демон: bind mount не используется, артефакты забираются `docker cp`. `make build/popcornclaw.apk`
 собирает всё целиком и подписывает релиз ключом, который выдаёт команда `KEY_CMD`: она получает
 каталог последним аргументом и кладёт туда `release.p12` (PKCS12, алиас `popcornclaw`) и `pass` с
 паролем. `make install TV=<адрес приставки>:5555` собирает APK и ставит его на приставку по adb.
 Тесты — `./gradlew testDebugUnitTest` в `launcher/`.
 
-`make player TV=<адрес приставки>:5555` собирает из исходников плеер — mpv-android и его библиотеки с нашими
-патчами, внутри [player/Dockerfile](player/Dockerfile), — подписывает тем же ключом и ставит. Официальный
-mpv-android на приставке заменяется: его APK и данные остаются в `/data/local/popcornclaw/backups`, данные
-переходят новому.
-
 ## Лицензия
 
 MIT, см. [LICENSE](LICENSE). Внутри APK — PicoClaw (MIT), TorrServer MatriX.149, ffprobe и ffmpeg из FFmpeg
-6.0.1 (GNU GPL v3, без изменений, отдельными процессами), ZXing и OkHttp (Apache 2.0); тексты лицензий
+6.0.1 (GNU GPL v3, без изменений, отдельными процессами), плеер (в целом GNU GPL v3: mpv-android, MIT, с mpv,
+FFmpeg и нашими патчами из [player/](player/), один из них сделан на основе патча из
+[roxy-tv](https://github.com/drewfoos/roxy-tv); отдельное приложение), ZXing и OkHttp (Apache 2.0); тексты лицензий
 и ссылки на исходники — в окне About лаунчера и в
 [launcher/app/src/main/assets/licenses/](launcher/app/src/main/assets/licenses/). Termux в APK не
 входит: приложение скачивает официальную сборку с GitHub при первом запуске.
-
-Плеер — отдельный APK: mpv-android (MIT) с mpv (GNU GPL v2 или новее) и нашими патчами из [player/](player/),
-один из них сделан на основе патча из [roxy-tv](https://github.com/drewfoos/roxy-tv) (GNU GPL v3).

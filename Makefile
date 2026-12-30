@@ -1,12 +1,11 @@
 # Builds PopcornClaw (the OmarchyTV launcher fork with the PicoClaw agent inside) and installs it onto an Android
 # TV box over network adb: make install TV=<box address>:5555. `make` or `make help` lists the targets. On its
-# first start the app sets the box up by itself: Termux, its config, the home screen, permissions.
+# first start the app sets the box up by itself: the player, Termux, its config, the home screen, permissions.
 # private/box.mk, gitignored, is read at the end when present: a maintainer's own boxes, configs and keys.
 
 DIR := /data/local/popcornclaw
 APP := xyz.vvzvlad.popcornclaw
 SERVICE := $(APP)/xyz.vvzvlad.popcornclaw.AgentService
-PLAYER := is.xyz.mpv
 # Recursive: TV may come from private/box.mk, which is read last.
 ADB = adb -s $(TV)
 # Termux is the agent's package manager. The GitHub build is debuggable, which is what lets
@@ -38,7 +37,7 @@ ENV := HOME=$(DIR) PICOCLAW_HOME=$(DIR) PICOCLAW_CONFIG=$(DIR)/config.json SSL_C
 	PATH=$$PATH:/data/data/com.termux/files/usr/bin PYTHONDONTWRITEBYTECODE=1
 SHELL := /bin/bash
 
-.PHONY: help install connect app player termux restart logs ask
+.PHONY: help install connect app termux restart logs ask
 
 help:
 	@grep -hE '^[a-z]+:.*## ' $(MAKEFILE_LIST) | sed 's/:.*## /\t/'
@@ -49,7 +48,7 @@ connect:
 	$(if $(TV),,$(error TV is not set: make <target> TV=<box address>:5555))
 	adb connect $(TV) >/dev/null
 
-app player termux restart logs ask: connect
+app termux restart logs ask: connect
 
 # Patched PicoClaw (picoclaw/Dockerfile) built on the docker daemon, once per ABI: the build/ directory's name
 # is the GOARCH (arm or arm64 for the boxes, amd64 for a server). Only the binary comes back.
@@ -76,11 +75,12 @@ define sign-apk
 endef
 
 # The app (launcher/Dockerfile: the OmarchyTV launcher fork) built on the docker daemon with the PicoClaw,
-# TorrServer, ffprobe and ffmpeg binaries inside as lib/{armeabi-v7a,arm64-v8a}/lib{picoclaw,torrserver,ffprobe,ffmpeg}.so.
+# TorrServer, ffprobe and ffmpeg binaries inside as lib/{armeabi-v7a,arm64-v8a}/lib{picoclaw,torrserver,ffprobe,ffmpeg}.so and the
+# player's signed APK as assets/player/mpv.apk, which the app installs on its first start.
 build/popcornclaw.apk: build/arm/picoclaw build/arm/libtorrserver.so build/arm/libffprobe.so build/arm/libffmpeg.so \
 	build/arm64/picoclaw build/arm64/libtorrserver.so build/arm64/libffprobe.so build/arm64/libffmpeg.so \
-	$(shell find launcher -type f -not -path 'launcher/app/src/main/jniLibs/*')
-	mkdir -p launcher/app/src/main/jniLibs/armeabi-v7a launcher/app/src/main/jniLibs/arm64-v8a
+	build/mpv.apk $(shell find launcher -type f -not -path 'launcher/app/src/main/jniLibs/*' -not -path 'launcher/app/src/main/assets/player/*')
+	mkdir -p launcher/app/src/main/jniLibs/armeabi-v7a launcher/app/src/main/jniLibs/arm64-v8a launcher/app/src/main/assets/player
 	cp build/arm/picoclaw launcher/app/src/main/jniLibs/armeabi-v7a/libpicoclaw.so
 	cp build/arm/libtorrserver.so launcher/app/src/main/jniLibs/armeabi-v7a/libtorrserver.so
 	cp build/arm/libffprobe.so launcher/app/src/main/jniLibs/armeabi-v7a/libffprobe.so
@@ -89,6 +89,7 @@ build/popcornclaw.apk: build/arm/picoclaw build/arm/libtorrserver.so build/arm/l
 	cp build/arm64/libtorrserver.so launcher/app/src/main/jniLibs/arm64-v8a/libtorrserver.so
 	cp build/arm64/libffprobe.so launcher/app/src/main/jniLibs/arm64-v8a/libffprobe.so
 	cp build/arm64/libffmpeg.so launcher/app/src/main/jniLibs/arm64-v8a/libffmpeg.so
+	cp build/mpv.apk launcher/app/src/main/assets/player/mpv.apk
 	$(if $(KEY_CMD),,$(error KEY_CMD is not set: a command that writes release.p12 and pass into the directory given last))
 	docker build -t popcornclaw-app launcher
 	$(call sign-apk,popcornclaw-app,$$ANDROID_HOME/build-tools/34.0.0/apksigner,app/build/outputs/apk/release/app-release-unsigned.apk)
@@ -192,29 +193,6 @@ app: build/popcornclaw.apk ## Build and install the app (launcher with the agent
 	$(ADB) shell 'appops set $(APP) SYSTEM_ALERT_WINDOW allow'
 	$(ADB) shell 'am startservice -n $(SERVICE)'
 
-# Android does not install an APK over one signed with another key, and ours are signed with the app's. Another build of the
-# player is uninstalled, and with it goes its data: its APK and data directory are kept in $(DIR)/backups, and ours gets the
-# data (`lib` and the caches are Android's own), under its own uid. A copy whose data ours has not got yet has no date in its
-# name, so a run that breaks off half way is finished by the next one.
-player: build/mpv.apk ## Build and install the player (mpv-android with our patches); an official mpv-android is replaced, its data kept
-	$(ADB) push build/mpv.apk /data/local/tmp/mpv.apk
-	$(ADB) shell 'trap "rm -f /data/local/tmp/mpv.apk" EXIT; \
-	  key() { dumpsys package $$1 | grep signatures= | grep -o "\[[^]]*\]"; }; \
-	  d=/data/data/$(PLAYER); b=$(DIR)/backups/$(PLAYER); now=$$(date +%Y%m%d-%H%M%S); \
-	  if apk=$$(pm path $(PLAYER)) && [ "$$(key $(PLAYER))" != "$$(key $(APP))" ]; then \
-	    [ ! -d $$b ] || mv $$b $$b-$$now-unused || exit 1; \
-	    am force-stop $(PLAYER) && mkdir -p $$b.part-$$now && cp "$${apk#package:}" $$b.part-$$now/base.apk && \
-	    cp -a $$d $$b.part-$$now/data && mv $$b.part-$$now $$b && pm uninstall $(PLAYER) || exit 1; \
-	  fi; \
-	  pm install -r /data/local/tmp/mpv.apk || exit 1; \
-	  [ -d $$b ] || exit 0; \
-	  am force-stop $(PLAYER); u=$$(stat -c %u $$d) || exit 1; for f in $$b/data/*; do \
-	    n=$${f##*/}; case $$n in lib|cache|code_cache) continue;; esac; \
-	    cp -a $$f $$d/ && chown -R $$u:$$u $$d/$$n || exit 1; \
-	  done; \
-	  restorecon -DR $$d; \
-	  mv $$b $$b-$$now && echo "the player that was installed and its data: $$b-$$now"'
-
 # AgentService kills the running gateway (SIGTERM, up to 10 s, then SIGKILL) and starts a new one, so the
 # restart is asynchronous: success is a live gateway with a pid other than the old one.
 # "[p]icoclaw" keeps pgrep from matching the adb shell whose command line holds the pattern.
@@ -236,9 +214,9 @@ ask: ## One-shot question to the agent from the command line: make ask Q="..."
 -include private/box.mk
 
 # Fail before the long build when the box or the signing key is missing (read after private/box.mk, which may set them).
-ifneq ($(filter install app player termux restart logs ask,$(MAKECMDGOALS)),)
+ifneq ($(filter install app termux restart logs ask,$(MAKECMDGOALS)),)
 $(if $(TV),,$(error TV is not set: make <target> TV=<box address>:5555))
 endif
-ifneq ($(filter install app player build/popcornclaw.apk build/mpv.apk,$(MAKECMDGOALS)),)
+ifneq ($(filter install app build/popcornclaw.apk build/mpv.apk,$(MAKECMDGOALS)),)
 $(if $(KEY_CMD),,$(error KEY_CMD is not set: a command that writes release.p12 and pass into the directory given last))
 endif

@@ -37,7 +37,8 @@ where his notes are; read it first when it is there.
   patches. `mpv-subtitle-layer.patch` (subtitles and OSD on a second surface for `vo=mediacodec_embed`),
   `mpv-matroska-profile.patch` (`codec-profile` of an MKV track before its decoder opens), `mpv-android.patch` (that
   surface in the app, and `output.lua`, which picks the output per file: 4K and HDR straight from the decoder to the
-  screen, the rest through `vo=gpu`). The package stays `is.xyz.mpv`
+  screen, the rest through `vo=gpu`). The package stays `is.xyz.mpv`. Its signed APK rides in the app as
+  `assets/player/mpv.apk`; `Provisioning.installPlayer` installs it, over an official mpv-android too
 - `launcher/app/src/main/assets/defaults/` — the `config.json` (PicoClaw config) and `AGENT.md` (facts
   about the box for the agent itself) a fresh box gets; keys go to `.security.yml` on the box, mode 600
 - `launcher/app/src/main/assets/termux/bootstrap.sh` — unpacks Termux's bootstrap without opening the app;
@@ -60,9 +61,8 @@ where his notes are; read it first when it is there.
 
 ```bash
 make install TV=<box address>:5555  # build the app and install it; the app sets the box up itself
-make app                            # after a launcher change
+make app                            # after a launcher or player change
 make app restart                    # after a PicoClaw patch change (restart ends a turn in progress)
-make player                         # after a change in player/
 make logs
 make ask Q="..."                    # one-shot question to the agent, no Telegram
 ```

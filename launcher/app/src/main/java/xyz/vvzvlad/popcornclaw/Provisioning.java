@@ -22,6 +22,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Enumeration;
 import java.util.Iterator;
 import java.util.List;
@@ -29,6 +30,8 @@ import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.zip.CRC32;
+import java.util.zip.CheckedInputStream;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
@@ -42,11 +45,11 @@ import okhttp3.ResponseBody;
 /**
  * Brings a fresh box to the state {@code make install} leaves it in, so the APK alone is the install: the
  * agent's files from neutral defaults inside the APK, the home screen, permissions, HDMI-CEC, resolv.conf,
- * the bundled TorrServer's settings, mpv-android's IPC socket, and Termux with its bootstrap and socat.
- * {@link AgentService} calls {@link #run} on its worker thread from its check loop until it returns true; the
- * Termux step, minutes long on a fresh box, runs on a thread of its own. Every step is idempotent. The agent's
- * files are written only while absent, so the owner's boxes keep the files make pushed there; mpv-android's
- * mpv.conf gets one input-ipc-server=@mpv line appended when it names no IPC socket.
+ * the bundled TorrServer's settings, the bundled player with its IPC socket, and Termux with its bootstrap and
+ * socat. {@link AgentService} calls {@link #run} on its worker thread from its check loop until it returns true;
+ * the player and Termux, minutes long on a fresh box, are installed on a thread of their own. Every step is
+ * idempotent. The agent's files are written only while absent, so the owner's boxes keep the files make pushed
+ * there; the player's mpv.conf gets one input-ipc-server=@mpv line appended when it names no IPC socket.
  */
 final class Provisioning {
     private static final String TAG = "PopcornClaw";
@@ -97,12 +100,19 @@ final class Provisioning {
     private static final String TERMUX_BOOTSTRAP_SHA256 = ARM64
             ? "5a1429b6c68ee3bdc17b5fd6e47ba42933ec924cd7283fe74992574e1d5badae"
             : "99660c5a95733765c9967309a0c91c67335e9804b9e2027cfba71926fa4a3140";
-    /** Termux and resolv.conf need the network, which may still be down at boot: tried at most this often. */
+    /**
+     * Termux and resolv.conf need the network, which may still be down at boot: tried at most this often, and so is the
+     * player, which shares Termux's thread.
+     */
     private static final long NET_GAP_MS = 3 * 60_000;
 
     private static final String MPV = "is.xyz.mpv";
-    /** mpv-android may be installed any time after the app: its mpv.conf is looked at this often until it is. */
-    private static final long MPV_GAP_MS = 60_000;
+    /** The player's APK among the assets: mpv-android with our patches (player/), put there by the Makefile. */
+    private static final String PLAYER_APK = "player/mpv.apk";
+    /** Where a replaced player's APK and data are kept: this and the date. */
+    private static final String PLAYER_BACKUP = DIR + "/backups/" + MPV;
+    /** The same copy while ours has not got the data yet; a name the agent's own copies in backups do not have. */
+    private static final String PLAYER_UNFINISHED = PLAYER_BACKUP + ".unfinished";
 
     private static final String TORRSERVER_SETTINGS = "http://127.0.0.1:8083/settings";
     private static final MediaType JSON_MEDIA = MediaType.parse("application/json");
@@ -134,16 +144,15 @@ final class Provisioning {
     private static volatile boolean noRoot;
 
     // Worker thread only.
-    private boolean surveyed, filesDone, setupDone, torrServerDone, resolvDone, mpvDone;
+    private boolean surveyed, filesDone, setupDone, torrServerDone, resolvDone;
     private final List<String> missing = new ArrayList<>();
     private long lastResolvTry = -NET_GAP_MS;
-    private long lastMpvTry = -MPV_GAP_MS;
-    // The Termux step runs on its own thread (a download and an unpack take minutes and must not hold the
-    // service's worker): the worker starts it and reads these; the thread writes them, and termuxPrefix and
-    // termuxSocat after the survey are the thread's alone.
-    private volatile boolean termuxDone, termuxRunning;
-    private volatile long termuxTriedAt = -NET_GAP_MS;
-    private volatile boolean termuxPrefix, termuxSocat;
+    // The player and Termux go in on their own thread (an install, a download and an unpack take minutes and must
+    // not hold the service's worker): the worker starts it and reads these; the thread writes them, and
+    // playerUnfinished, termuxPrefix and termuxSocat after the survey are the thread's alone.
+    private volatile boolean playerDone, termuxDone, appsRunning;
+    private volatile long appsTriedAt = -NET_GAP_MS;
+    private volatile boolean playerUnfinished, termuxPrefix, termuxSocat;
 
     Provisioning(Context ctx) {
         this.ctx = ctx;
@@ -184,30 +193,31 @@ final class Provisioning {
             lastResolvTry = now;
             resolvDone = resolvConf();
         }
-        if (!mpvDone && now - lastMpvTry >= MPV_GAP_MS) {
-            lastMpvTry = now;
-            mpvDone = mpvIpc();
-        }
-        // One Termux thread at a time; the gap counts from the end of the last try.
-        if (!termuxDone && !termuxRunning && now - termuxTriedAt >= NET_GAP_MS) {
-            termuxRunning = true;
+        // One such thread at a time; the gap counts from the end of the last try.
+        if (!(playerDone && termuxDone) && !appsRunning && now - appsTriedAt >= NET_GAP_MS) {
+            appsRunning = true;
             new Thread(() -> {
                 try {
-                    termuxDone = termux();
+                    if (!playerDone) playerDone = player();
+                    if (!termuxDone) termuxDone = termux();
                 } finally {
-                    termuxTriedAt = SystemClock.elapsedRealtime();
-                    termuxRunning = false;
+                    appsTriedAt = SystemClock.elapsedRealtime();
+                    appsRunning = false;
                 }
-            }, "popcornclaw-termux").start();
+            }, "popcornclaw-apps").start();
         }
-        return filesDone && setupDone && torrServerDone && resolvDone && mpvDone && termuxDone;
+        return filesDone && setupDone && torrServerDone && resolvDone && playerDone && termuxDone;
     }
 
-    /** What is there already, in one su: the files, TorrServer's marker, Termux's prefix and socat, resolv.conf. */
+    /**
+     * What is there already, in one su: the files, TorrServer's marker, a replaced player's data not given to ours
+     * yet, Termux's prefix and socat, resolv.conf.
+     */
     private boolean survey() {
         String script = "D=" + DIR + "\n"
                 + "for f in " + TextUtils.join(" ", FILES) + "; do [ -e \"$D/$f\" ] || echo \"missing $f\"; done\n"
                 + "[ -e $D/.torrserver ] && echo torrserver\n"
+                + "[ -d " + PLAYER_UNFINISHED + " ] && echo player-unfinished\n"
                 + "[ -d " + TERMUX_PREFIX + " ] && echo termux\n"
                 + "[ -x " + TERMUX_PREFIX + "/bin/socat ] && echo socat\n"
                 + "[ -f /system/etc/resolv.conf ] && echo resolv\n"
@@ -224,6 +234,8 @@ final class Provisioning {
                 missing.add(line.substring("missing ".length()));
             } else if (line.equals("torrserver")) {
                 torrServerDone = true;
+            } else if (line.equals("player-unfinished")) {
+                playerUnfinished = true;
             } else if (line.equals("termux")) {
                 termuxPrefix = true;
             } else if (line.equals("socat")) {
@@ -349,17 +361,96 @@ final class Provisioning {
     }
 
     /**
-     * Names mpv-android's IPC socket in its mpv.conf: input-ipc-server=@mpv, the abstract socket tv_mcp
-     * ({@link MpvIpc}) and the agent's socat talk to. An mpv.conf that already names one is left as it is; the line
-     * is appended to the owner's other settings. False while mpv-android is not installed: tried again later.
+     * The player rides inside this APK: it is installed when it is missing or is any other build, so an update of the
+     * app brings its player along.
      */
-    private boolean mpvIpc() {
-        // Asked without root: each su flashes the root app's toast on the TV, and this waits for an install.
+    private boolean player() {
+        if ((playerUnfinished || !playerCurrent()) && !installPlayer()) return false;
+        return mpvIpc();
+    }
+
+    /** Whether the installed player is the bundled APK: the size, then the CRC, which the zip directory of ours has. */
+    private boolean playerCurrent() {
+        try (ZipFile own = new ZipFile(ctx.getPackageCodePath())) {
+            ZipEntry bundled = own.getEntry("assets/" + PLAYER_APK);
+            File installed = new File(ctx.getPackageManager().getApplicationInfo(MPV, 0).sourceDir);
+            if (installed.length() != bundled.getSize()) return false;
+            CRC32 crc = new CRC32();
+            try (InputStream in = new CheckedInputStream(new FileInputStream(installed), crc)) {
+                copy(in, null, null);
+            }
+            return crc.getValue() == bundled.getCrc();
+        } catch (PackageManager.NameNotFoundException e) {
+            return false;
+        } catch (IOException e) {
+            Log.w(TAG, "provisioning: cannot compare the installed player with the bundled one", e);
+            return false;
+        }
+    }
+
+    /**
+     * Whether the installed player is signed with another key than this app. The certificates themselves are compared:
+     * slimBOXtv answers PackageManager.checkSignatures with a match for packages signed with different keys.
+     */
+    private boolean playerForeign() {
+        PackageManager pm = ctx.getPackageManager();
         try {
-            ctx.getPackageManager().getPackageInfo(MPV, 0);
+            return !Arrays.equals(pm.getPackageInfo(ctx.getPackageName(), PackageManager.GET_SIGNATURES).signatures,
+                    pm.getPackageInfo(MPV, PackageManager.GET_SIGNATURES).signatures);
         } catch (PackageManager.NameNotFoundException e) {
             return false;
         }
+    }
+
+    /**
+     * Installs the bundled player. Android does not install an APK over one signed with another key, and the player
+     * is signed with this app's. Another build of mpv-android is uninstalled, and with it goes its data: its APK and
+     * data directory are copied to {@link #PLAYER_UNFINISHED}, and ours gets the data (lib and the caches are Android's
+     * own), under its own uid; then the copy becomes {@link #PLAYER_BACKUP} with the date. A run that breaks off half
+     * way leaves the first directory, and the next one finishes it. What was copied is synced before the next step
+     * drops the original: a box is switched off by pulling the plug.
+     */
+    private boolean installPlayer() {
+        playerUnfinished = true;
+        File apk = new File(ctx.getCacheDir(), "mpv.apk");
+        try (InputStream in = ctx.getAssets().open(PLAYER_APK); OutputStream out = new FileOutputStream(apk)) {
+            copy(in, out, null);
+        } catch (IOException e) {
+            Log.w(TAG, "provisioning: cannot extract the player", e);
+            return false;
+        }
+        String tmp = "/data/local/tmp/popcornclaw-mpv.apk";
+        String script = "trap 'rm -f " + tmp + "' EXIT\n"
+                + "d=/data/data/" + MPV + "; u=" + PLAYER_UNFINISHED + "; b=" + PLAYER_BACKUP + "-$(date +%Y%m%d-%H%M%S)\n"
+                + (!playerForeign() ? ""
+                        : "[ ! -d $u ] || mv $u $b-unused || exit 1\n"
+                        + "am force-stop " + MPV + " && mkdir -p $b.part || exit 1\n"
+                        // A player from Google Play may be several APKs.
+                        + "for p in $(pm path " + MPV + "); do cp \"${p#package:}\" $b.part/ || exit 1; done\n"
+                        + "cp -a $d $b.part/data && sync && mv $b.part $u && pm uninstall " + MPV + " || exit 1\n")
+                // pm takes the APK from /data/local/tmp.
+                + "cp " + apk + " " + tmp + " && chmod 644 " + tmp + " && pm install -r " + tmp + " || exit 1\n"
+                + "[ -d $u ] || exit 0\n"
+                + "am force-stop " + MPV + "; id=$(stat -c %u $d) || exit 1\n"
+                + "for f in $u/data/*; do\n"
+                + "  n=${f##*/}; case $n in lib|cache|code_cache) continue;; esac\n"
+                + "  cp -a $f $d/ && chown -R $id:$id $d/$n || exit 1\n"
+                + "done\n"
+                + "restorecon -DR $d\n"
+                + "sync; mv $u $b && echo \"the player that was installed and its data: $b\"\n";
+        Result r = root(script, null, 5 * 60_000);
+        Log.i(TAG, "provisioning: player install, su exited with " + r.code + ": " + r.out.trim());
+        if (!apk.delete()) Log.w(TAG, "provisioning: cannot delete " + apk);
+        playerUnfinished = r.code != 0;
+        return r.code == 0;
+    }
+
+    /**
+     * Names the player's IPC socket in its mpv.conf: input-ipc-server=@mpv, the abstract socket tv_mcp
+     * ({@link MpvIpc}) and the agent's socat talk to. An mpv.conf that already names one is left as it is; the line
+     * is appended to the owner's other settings.
+     */
+    private boolean mpvIpc() {
         String d = "/data/data/" + MPV;
         String script = "f=" + d + "/files/mpv.conf\n"
                 + "grep -q '^input-ipc-server=' $f 2>/dev/null && exit 0\n"
@@ -409,7 +500,7 @@ final class Provisioning {
     /**
      * Termux, the agent's package manager: installed from the pinned GitHub build, then its bootstrap unpacked,
      * then socat, which the control panel's player tool and the agent talk to mpv's IPC socket through.
-     * Runs on the "popcornclaw-termux" thread {@link #run} starts, never on the service's worker.
+     * Runs on the "popcornclaw-apps" thread {@link #run} starts, never on the service's worker.
      */
     private boolean termux() {
         File cache = ctx.getCacheDir();
