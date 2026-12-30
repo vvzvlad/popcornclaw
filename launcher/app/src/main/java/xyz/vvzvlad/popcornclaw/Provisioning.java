@@ -42,7 +42,7 @@ import okhttp3.ResponseBody;
 /**
  * Brings a fresh box to the state {@code make install} leaves it in, so the APK alone is the install: the
  * agent's files from neutral defaults inside the APK, the home screen, permissions, HDMI-CEC, resolv.conf,
- * RuTor search in the bundled TorrServer, mpv-android's IPC socket, and Termux with its bootstrap and socat.
+ * the bundled TorrServer's settings, mpv-android's IPC socket, and Termux with its bootstrap and socat.
  * {@link AgentService} calls {@link #run} on its worker thread from its check loop until it returns true; the
  * Termux step, minutes long on a fresh box, runs on a thread of its own. Every step is idempotent. The agent's
  * files are written only while absent, so the owner's boxes keep the files make pushed there; mpv-android's
@@ -134,7 +134,7 @@ final class Provisioning {
     private static volatile boolean noRoot;
 
     // Worker thread only.
-    private boolean surveyed, filesDone, setupDone, rutorDone, resolvDone, mpvDone;
+    private boolean surveyed, filesDone, setupDone, torrServerDone, resolvDone, mpvDone;
     private final List<String> missing = new ArrayList<>();
     private long lastResolvTry = -NET_GAP_MS;
     private long lastMpvTry = -MPV_GAP_MS;
@@ -178,7 +178,7 @@ final class Provisioning {
         }
         if (!filesDone) filesDone = writeDefaults();
         if (!setupDone) setupDone = setup();
-        if (!rutorDone) rutorDone = enableRutor();
+        if (!torrServerDone) torrServerDone = torrServer();
         long now = SystemClock.elapsedRealtime();
         if (!resolvDone && now - lastResolvTry >= NET_GAP_MS) {
             lastResolvTry = now;
@@ -200,14 +200,14 @@ final class Provisioning {
                 }
             }, "popcornclaw-termux").start();
         }
-        return filesDone && setupDone && rutorDone && resolvDone && mpvDone && termuxDone;
+        return filesDone && setupDone && torrServerDone && resolvDone && mpvDone && termuxDone;
     }
 
-    /** What is there already, in one su: the files, RuTor's marker, Termux's prefix and socat, resolv.conf. */
+    /** What is there already, in one su: the files, TorrServer's marker, Termux's prefix and socat, resolv.conf. */
     private boolean survey() {
         String script = "D=" + DIR + "\n"
                 + "for f in " + TextUtils.join(" ", FILES) + "; do [ -e \"$D/$f\" ] || echo \"missing $f\"; done\n"
-                + "[ -e $D/.rutor ] && echo rutor\n"
+                + "[ -e $D/.torrserver ] && echo torrserver\n"
                 + "[ -d " + TERMUX_PREFIX + " ] && echo termux\n"
                 + "[ -x " + TERMUX_PREFIX + "/bin/socat ] && echo socat\n"
                 + "[ -f /system/etc/resolv.conf ] && echo resolv\n"
@@ -222,8 +222,8 @@ final class Provisioning {
             line = line.trim();
             if (line.startsWith("missing ")) {
                 missing.add(line.substring("missing ".length()));
-            } else if (line.equals("rutor")) {
-                rutorDone = true;
+            } else if (line.equals("torrserver")) {
+                torrServerDone = true;
             } else if (line.equals("termux")) {
                 termuxPrefix = true;
             } else if (line.equals("socat")) {
@@ -329,20 +329,22 @@ final class Provisioning {
     }
 
     /**
-     * Turns on RuTor search in the bundled TorrServer once (marker DIR/.rutor), so tv_mcp finds releases with no
-     * Jackett. TorrServer is started after the first pass and takes a moment to listen: until it answers, every
-     * check tries again. The settings go back whole, with only EnableRutorSearch changed.
+     * Sets up the bundled TorrServer once (marker DIR/.torrserver). RuTor search on, so tv_mcp finds releases with
+     * no Jackett. ResponsiveMode off: with it TorrServer hands the player blocks whose piece is not hash-checked yet,
+     * and a bad block from a peer breaks the picture. TorrServer is started after the first pass and takes a moment
+     * to listen: until it answers, every check tries again. The settings go back whole, with only these two changed.
      */
-    private boolean enableRutor() {
+    private boolean torrServer() {
         try {
             JSONObject sets = new JSONObject(postSettings("{\"action\":\"get\"}"));
             sets.put("EnableRutorSearch", true);
+            sets.put("ResponsiveMode", false);
             postSettings(new JSONObject().put("action", "set").put("sets", sets).toString());
         } catch (IOException | JSONException e) {
             return false;
         }
-        Result r = root("echo 1 > " + DIR + "/.rutor", null, 15_000);
-        Log.i(TAG, "provisioning: RuTor search enabled in TorrServer; marker: su exited with " + r.code);
+        Result r = root("echo 1 > " + DIR + "/.torrserver", null, 15_000);
+        Log.i(TAG, "provisioning: TorrServer set up; marker: su exited with " + r.code);
         return r.code == 0;
     }
 
